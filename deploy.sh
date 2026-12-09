@@ -79,6 +79,35 @@ push() {
 }
 
 wants() { [[ " ${TARGETS[*]} " == *" $1 "* ]]; }
+
+# A game's files for the domain root (its site-root/ folder, e.g. .well-known/assetlinks.json for
+# Android App Links). Uploaded without --delete: other files there (the host's certificate
+# challenges, other games' files) stay. Files still holding a REPLACE_WITH placeholder are skipped.
+deploy_root_files() {
+    local name="$1" dir="$2/site-root"
+    [ -d "$dir" ] || return 0
+    local skip=(--exclude README.md)
+    while IFS= read -r f; do
+        echo -e "${RED}${name}: ${f#"$dir"/} still has a placeholder, not uploading it${NC}"
+        skip+=(--exclude "${f#"$dir"/}")
+    done < <(grep -rl --exclude README.md 'REPLACE_WITH' "$dir" || true)
+    echo -e "${GREEN}Uploading ${name}'s root files...${NC}"
+    local opts=()
+    for o in "${RSYNC_OPTS[@]}"; do [ "$o" = "--delete" ] || opts+=("$o"); done
+    rsync "${opts[@]}" "${skip[@]}" "$dir/" "${USERNAME}@${SERVER}:${REMOTE_ROOT}/"
+}
+
+# Android only trusts assetlinks.json served as JSON, with a 200 and no redirect.
+check_assetlinks() {
+    local url="https://mimhoff.com/.well-known/assetlinks.json" body status
+    body=$(curl -sS --max-time 20 -w '\n%{http_code}' "$url" || true)
+    status="${body##*$'\n'}"
+    if [ "$status" = "200" ] && printf '%s' "${body%$'\n'*}" | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null; then
+        echo -e "${GREEN}✓ ${url} is served as valid JSON${NC}"
+    else
+        echo -e "${RED}✗ ${url}: HTTP ${status:-none} or not valid JSON; App Links won't verify${NC}"
+    fi
+}
 done_msg() { if $DRY_RUN; then echo "$1 dry run complete (nothing uploaded)"; else echo "$1 deployed"; fi; }
 
 # Test and build a Vite game, then rsync its dist/ (not the source) to the server.
@@ -117,7 +146,8 @@ if wants site; then
     echo -e "${GREEN}Building and deploying profile site...${NC}"
     cd "$ASTRO_DIR"
     npm run build
-    # Game subdirectories (and Dreamhost's .dh-diag link) are excluded so --delete doesn't remove them
+    # Game subdirectories, Dreamhost's .dh-diag link and .well-known/ (games' root files, the host's
+    # certificate challenges) are excluded so --delete doesn't remove them
     push \
         --exclude 'wordlock/' \
         --exclude 'duck-tictactoe/' \
@@ -126,12 +156,19 @@ if wants site; then
         --exclude 'chain-4/' \
         --exclude 'shared-game-components/' \
         --exclude '.dh-diag' \
+        --exclude '.well-known/' \
         "${ASTRO_DIR}/dist/" "${USERNAME}@${SERVER}:${REMOTE_ROOT}/"
     echo -e "${GREEN}✓ $(done_msg "Profile site")${NC}"
     echo ""
 fi
 
-wants wordlock && deploy_game "WordLock" "${GAMES_DIR}/wordlock" "$REMOTE_WORDLOCK"
+if wants wordlock; then
+    deploy_game "WordLock" "${GAMES_DIR}/wordlock" "$REMOTE_WORDLOCK"
+    deploy_root_files "WordLock" "${GAMES_DIR}/wordlock"
+    $DRY_RUN || [ ! -f "${GAMES_DIR}/wordlock/site-root/.well-known/assetlinks.json" ] ||
+        grep -q REPLACE_WITH "${GAMES_DIR}/wordlock/site-root/.well-known/assetlinks.json" || check_assetlinks
+    echo ""
+fi
 wants duck && deploy_game "Duck Tic-Tac-Toe" "${GAMES_DIR}/duck-tictactoe" "$REMOTE_DUCKTTT"
 wants mystery && deploy_game "Mystery Machine" "${GAMES_DIR}/mystery-machine" "$REMOTE_MYSTERY"
 wants chang && deploy_game "Chang & Me" "${GAMES_DIR}/chang-and-me" "$REMOTE_CHANG"
